@@ -166,7 +166,10 @@ interface ListScreenProps {
   onEditItem: (listId: string, itemId: string, updates: Partial<ListItem>) => void;
   onRemoveItem: (listId: string, itemId: string) => void;
   onDeleteList: (listId: string) => void;
-  onStartPurchaseFromList: (list: List) => void;
+  onStartPurchaseFromList: (
+    list: List,
+    options?: { name?: string; budget?: number; storeName?: string }
+  ) => void;
 }
 
 export function ListScreen({
@@ -369,17 +372,20 @@ export function ListScreen({
       const isWeightedItem = Boolean(
         (parsedItem as any).is_weighted || (parsedItem as any).isWeighted
       );
+      const weightVal = isWeightedItem
+        ? validateItemQuantity((parsedItem as any).weight ?? parsedItem.quantity, 1)
+        : undefined;
 
       // Ignora qualquer valor financeiro na Lista Planejada
       onAddItem(list.id, {
         name: nameStr,
         category: categoryStr,
         quantity: isWeightedItem ? 1 : qty,
-        weight: isWeightedItem ? qty : undefined,
+        weight: weightVal,
         isWeighted: isWeightedItem,
       });
 
-      const formattedQty = isWeightedItem ? `${qty} kg` : `${qty} un`;
+      const formattedQty = isWeightedItem ? `${weightVal} kg` : `${qty} un`;
       showToast(`"${nameStr}" (${formattedQty}) adicionado à lista!`, 3500);
     } catch (err) {
       console.error('Erro no assistente de voz da lista, aplicando fallback local:', err);
@@ -814,16 +820,26 @@ export function ListScreen({
   };
 
   const handleSaveAndFinish = async () => {
-    if (onSaveList) {
-      await onSaveList(list);
+    const trimmed = titleValue.trim();
+    if (trimmed && trimmed !== list.name) {
+      onUpdateName(list.id, trimmed);
     }
-    showToast('Lista salva com sucesso!');
+    if (onSaveList) {
+      const ok = await onSaveList(list);
+      if (ok === false) {
+        showToast('Não foi possível salvar a lista. Tente novamente.');
+        return;
+      }
+    } else {
+      showToast('Lista salva com sucesso!');
+    }
     onBack();
   };
 
   const handleBack = () => {
-    if (onSaveList) {
-      onSaveList(list);
+    const trimmed = titleValue.trim();
+    if (trimmed && trimmed !== list.name) {
+      onUpdateName(list.id, trimmed);
     }
     onBack();
   };
@@ -1398,10 +1414,17 @@ export function ListScreen({
             await onSaveList(list);
           }
           setIsStartPurchaseModalOpen(false);
-          onStartPurchaseFromList({
-            ...list,
-            name: params.name || list.name,
-          });
+          onStartPurchaseFromList(
+            {
+              ...list,
+              name: params.name || list.name,
+            },
+            {
+              name: params.name,
+              budget: params.budget,
+              storeName: params.storeName,
+            }
+          );
         }}
       />
 

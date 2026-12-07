@@ -42,7 +42,6 @@ import { EditItemModal } from './EditItemModal';
 import { ImportListModal } from './ImportListModal';
 import { AnimatedCurrency } from './AnimatedCurrency';
 import { MOTION_TOKENS, MOTION_VARIANTS, useMotionConfig } from '../styles/motionSystem';
-import { fireCelebrationConfetti } from './PurchaseCelebrationModal';
 import {
   calculateItemSubtotal,
   calculatePurchaseTotal,
@@ -380,17 +379,21 @@ export function PurchaseScreen({
       startVoiceCooldown();
 
       if (onAddItem) {
+        const weightVal = localParsed.isWeighted
+          ? validateItemQuantity(localParsed.quantity, 1)
+          : undefined;
         onAddItem(purchase.id, {
           name: localParsed.name,
           category: localParsed.category,
-          quantity: localParsed.quantity,
+          quantity: localParsed.isWeighted ? 1 : localParsed.quantity,
+          weight: weightVal,
           isWeighted: localParsed.isWeighted,
           price: localParsed.price,
           bought: Boolean(localParsed.price && localParsed.price > 0),
         });
 
         const formattedQty = localParsed.isWeighted
-          ? `${localParsed.quantity} kg`
+          ? `${weightVal} kg`
           : `${localParsed.quantity} un`;
         const formattedPrice = localParsed.price
           ? ` por ${formatCurrencyBRL(localParsed.price)}`
@@ -490,19 +493,23 @@ export function PurchaseScreen({
       const priceNum = rawValidatedPrice !== undefined && rawValidatedPrice > 0 ? rawValidatedPrice : undefined;
       const categoryStr = sanitizeItemCategory(parsedItem.category, 'Geral');
       const isWeightedItem = Boolean((parsedItem as any).is_weighted || (parsedItem as any).isWeighted);
+      const weightVal = isWeightedItem
+        ? validateItemQuantity((parsedItem as any).weight ?? parsedItem.quantity, 1)
+        : undefined;
 
-      // Injeta o item no carrinho com nome limpo, quantidade e preço corretos
+      // Injeta o item no carrinho com nome limpo, quantidade/peso e preço corretos
       if (onAddItem) {
         onAddItem(purchase.id, {
           name: nameStr,
           category: categoryStr,
-          quantity: qty,
+          quantity: isWeightedItem ? 1 : qty,
+          weight: weightVal,
           isWeighted: isWeightedItem,
           price: priceNum,
           bought: Boolean(priceNum && priceNum > 0),
         });
 
-        const formattedQty = isWeightedItem ? `${qty} kg` : `${qty} un`;
+        const formattedQty = isWeightedItem ? `${weightVal} kg` : `${qty} un`;
         const formattedPrice = priceNum ? ` por ${formatCurrencyBRL(priceNum)}` : '';
         showToast(`"${nameStr}" (${formattedQty}${formattedPrice}) adicionado!`, 3500);
       }
@@ -514,16 +521,20 @@ export function PurchaseScreen({
           showToast('Diga o nome do produto. Ex: 3 bananas por 5 reais', 3500);
           return;
         }
+        const weightVal = localParsed.isWeighted
+          ? validateItemQuantity(localParsed.quantity, 1)
+          : undefined;
         onAddItem(purchase.id, {
           name: localParsed.name,
           category: localParsed.category,
-          quantity: localParsed.quantity,
+          quantity: localParsed.isWeighted ? 1 : localParsed.quantity,
+          weight: weightVal,
           isWeighted: localParsed.isWeighted,
           price: localParsed.price,
           bought: Boolean(localParsed.price && localParsed.price > 0),
         });
 
-        const formattedQty = localParsed.isWeighted ? `${localParsed.quantity} kg` : `${localParsed.quantity} un`;
+        const formattedQty = localParsed.isWeighted ? `${weightVal} kg` : `${localParsed.quantity} un`;
         const formattedPrice = localParsed.price ? ` por ${formatCurrencyBRL(localParsed.price)}` : '';
         showToast(`"${localParsed.name}" (${formattedQty}${formattedPrice}) adicionado!`, 3500);
       }
@@ -823,7 +834,7 @@ export function PurchaseScreen({
     const trimmed = titleValue.trim();
     if (trimmed) {
       setTitleValue(trimmed);
-      onUpdateName(purchase.id, trimmed);
+      onUpdateName?.(purchase.id, trimmed);
     } else {
       // Se estiver vazio, mantém o nome padrão da compra e deixa o placeholder visível
       setTitleValue('');
@@ -850,17 +861,17 @@ export function PurchaseScreen({
       if (existingItem.isWeighted) {
         const currentWeight = existingItem.weight ?? existingItem.quantity ?? 1;
         const newWeight = validateItemQuantity(currentWeight + 1, 1);
-        onEditItem(purchase.id, existingItem.id, { weight: newWeight });
+        onEditItem?.(purchase.id, existingItem.id, { weight: newWeight });
         showFeedbackToast(`"${existingItem.name}" +1kg (Total: ${newWeight.toString().replace('.', ',')} kg)`);
       } else {
         const currentQty = validateItemQuantity((existingItem.quantity || 1) + 1, 1);
-        onEditItem(purchase.id, existingItem.id, { quantity: currentQty });
+        onEditItem?.(purchase.id, existingItem.id, { quantity: currentQty });
         showFeedbackToast(`"${existingItem.name}" +1 un (Total: ${currentQty})`);
       }
       return;
     }
 
-    onAddItem(purchase.id, {
+    onAddItem?.(purchase.id, {
       name: safeName,
       category: safeCategory,
       isWeighted,
@@ -880,7 +891,7 @@ export function PurchaseScreen({
 
   // Salvar Modal de Edição Completa
   const handleSaveFullEdit = (itemId: string, updates: Partial<Item>) => {
-    onEditItem(purchase.id, itemId, updates);
+    onEditItem?.(purchase.id, itemId, updates);
     showFeedbackToast(`"${updates.name || 'Item'}" atualizado`);
   };
 
@@ -919,11 +930,11 @@ export function PurchaseScreen({
       if (existingItem.isWeighted) {
         const currentWeight = existingItem.weight ?? existingItem.quantity ?? 1;
         const newWeight = Math.round((currentWeight + 1) * 1000) / 1000;
-        onEditItem(purchase.id, existingItem.id, { weight: newWeight });
+        onEditItem?.(purchase.id, existingItem.id, { weight: newWeight });
         showFeedbackToast(`"${existingItem.name}" +1kg (Total: ${newWeight.toString().replace('.', ',')} kg)`);
       } else {
         const currentQty = (existingItem.quantity || 1) + 1;
-        onEditItem(purchase.id, existingItem.id, { quantity: currentQty });
+        onEditItem?.(purchase.id, existingItem.id, { quantity: currentQty });
         showFeedbackToast(`"${existingItem.name}" +1 un (Total: ${currentQty})`);
       }
       return;
@@ -933,7 +944,7 @@ export function PurchaseScreen({
       suggestion.defaultPricingMode
     );
 
-    onAddItem(purchase.id, {
+    onAddItem?.(purchase.id, {
       name: suggestion.name,
       category: suggestion.category,
       quantity: 1,
@@ -1011,9 +1022,6 @@ export function PurchaseScreen({
       if (trimmed && onUpdateName && trimmed !== purchase.name) {
         onUpdateName(purchase.id, trimmed);
       }
-
-      // Disparar animação de celebração
-      fireCelebrationConfetti();
 
       // Finalizar a compra chamando o hook que faz UPDATE no registro existente (NUNCA INSERT)
       if (onFinishPurchase) {
@@ -1479,9 +1487,9 @@ export function PurchaseScreen({
                                     item={item}
                                     purchaseId={purchase.id}
                                     onToggleBought={handleToggleItemBought}
-                                    onEditItem={onEditItem}
+                                    onEditItem={onEditItem || (() => {})}
                                     onRemoveItem={(pId, iId) => {
-                                      onRemoveItem(pId, iId);
+                                      onRemoveItem?.(pId, iId);
                                       showToast(`"${item.name}" removido da lista`);
                                     }}
                                     getCategoryBadgeStyle={getCategoryBadgeStyle}

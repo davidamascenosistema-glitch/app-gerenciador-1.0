@@ -6,10 +6,11 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI, Type } from '@google/genai';
 
 async function startServer() {
+  process.env.NODE_ENV = process.env.NODE_ENV || 'development';
   const app = express();
   app.disable('x-powered-by');
   // AI Studio Cloud Run uses an internal Nginx reverse-proxy on port 8080 that forwards traffic to port 3000
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
 
   // Cabeçalhos de Segurança HTTP essenciais
   app.use((req, res, next) => {
@@ -45,17 +46,25 @@ async function startServer() {
 
   app.use(express.json({ limit: '15mb' }));
 
-  // Limitador de taxa em memória (Rate Limiter por IP) para /api/voice-parse (máx 20 req/min por IP)
-  const VOICE_RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minuto
+  // Limitadores de taxa em memória (Rate Limiters por IP)
+  const RATE_LIMIT_WINDOW_MS = 60 * 1000; // 1 minuto
   const VOICE_RATE_LIMIT_MAX_REQUESTS = 20;
-  const voiceRateLimitStore = new Map<string, { count: number; resetAt: number }>();
+  const FEEDBACK_RATE_LIMIT_MAX_REQUESTS = 5;
+  const RECEIPT_RATE_LIMIT_MAX_REQUESTS = 10;
+  const rateLimitStores = {
+    voice: new Map<string, { count: number; resetAt: number }>(),
+    feedback: new Map<string, { count: number; resetAt: number }>(),
+    receipt: new Map<string, { count: number; resetAt: number }>(),
+  };
 
   // Limpeza periódica de IPs expirados em memória a cada 2 minutos
   setInterval(() => {
     const now = Date.now();
-    for (const [ip, entry] of voiceRateLimitStore.entries()) {
-      if (now >= entry.resetAt) {
-        voiceRateLimitStore.delete(ip);
+    for (const store of Object.values(rateLimitStores)) {
+      for (const [ip, entry] of store.entries()) {
+        if (now >= entry.resetAt) {
+          store.delete(ip);
+        }
       }
     }
   }, 2 * 60 * 1000).unref?.();
@@ -71,6 +80,35 @@ async function startServer() {
     return req.ip || req.socket?.remoteAddress || 'unknown-ip';
   }
 
+  function applyRateLimit(
+    store: Map<string, { count: number; resetAt: number }>,
+    maxRequests: number,
+    req: express.Request,
+    res: express.Response
+  ): boolean {
+    const clientIp = getClientIp(req);
+    const now = Date.now();
+    const rateEntry = store.get(clientIp);
+
+    if (!rateEntry || now >= rateEntry.resetAt) {
+      store.set(clientIp, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
+      return true;
+    }
+
+    if (rateEntry.count >= maxRequests) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((rateEntry.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSeconds));
+      res.status(429).json({
+        error: `Limite de requisições excedido (máximo de ${maxRequests} por minuto). Tente novamente em ${retryAfterSeconds}s.`,
+      });
+      return false;
+    }
+
+    rateEntry.count += 1;
+    store.set(clientIp, rateEntry);
+    return true;
+  }
+
   // API Health Check
   app.get('/api/health', (req, res) => {
     res.json({ status: 'ok' });
@@ -79,6 +117,9 @@ async function startServer() {
   // API Enviar Feedback (Formspree / Notificação)
   const MAX_FEEDBACK_MESSAGE_LENGTH = 1000;
   app.post('/api/feedback', async (req, res) => {
+    if (!applyRateLimit(rateLimitStores.feedback, FEEDBACK_RATE_LIMIT_MAX_REQUESTS, req, res)) {
+      return;
+    }
     try {
       const { category, message, email, name, metadata } = req.body || {};
 
@@ -274,53 +315,119 @@ async function startServer() {
   // Heurística de fallback em português executada no servidor caso Gemini esteja com alta demanda
   function serverFallbackParseVoice(transcript: string) {
     const safeInput = sanitizeCleanString(transcript, MAX_VOICE_TRANSCRIPT_LENGTH);
-    const text = safeInput.toLowerCase();
-    const isWeighted = /(?:quilo|quilos|kg|grama|gramas|\bg\b|pesado|pesada)/i.test(text);
+    let text = safeInput
+      .replace(/^(?:adicionar|adicione|adiciona|colocar|coloque|coloca|comprar|comprei|botar|bota|insere|inserir|anotar|anota)\s+/i, '')
+      .trim();
 
+    if (!text) text = safeInput;
+
+    let isWeighted = /\b(?:quilo|quilos|kg|grama|gramas|\bg\b|pesado|pesada)\b/i.test(text) || /\d+(?:[.,]\d+)?\s*(?:kg|g)\b/i.test(text);
+
+    // 1. Preço: exige marcador monetário ou preposição explícita (nunca confunde quantidade inicial com preço)
     let price = 0;
     const compoundMatch = text.match(
-      /(?:\b(?:por|a|de|custou|custando)\s+)?(?:r\$\s*)?(\d+)\s*(?:reais|real|pila)?\s+e\s+(\d{1,2})\s*(?:centavos|centavo|cts)?\b/i
+      /(?:\b(?:por|a|de|custou|custando)\s+)?(?:r\$\s*)?(\d+)\s*(?:reais|real|conto|contos|pila|pilas)\s+e\s+(\d{1,2})\s*(?:centavos|centavo|cts)?\b|(?:\b(?:por|a|custou|custando)\s+|r\$\s*)(\d+)\s+e\s+(\d{1,2})(?:\s*(?:centavos|centavo|cts))?\b/i
     );
     const onlyCentavosMatch = text.match(
       /(?:\b(?:por|a|de|custou|custando)\s+)?(?:r\$\s*)?(\d{1,2})\s*(?:centavos|centavo|cts)\b/i
     );
-    const priceRegex = /(?:r\$\s*|custou\s*|a\s*|por\s*|de\s*)?(\d+(?:[.,]\d{1,2})?)\s*(?:reais|real|pila)?/i;
-    const priceMatch = text.match(priceRegex);
+    const explicitPriceMatch = text.match(
+      /(?:(?:\b(?:por|a|de|custou|custando)\s+)?(?:r\$\s*)(\d+(?:[.,]\d{1,2})?)(?!\s*[.,]\d)\s*(?:reais|real|conto|contos|pila|pilas)?|(?:\b(?:por|a|de|custou|custando)\s+)?(?:r\$\s*)?(\d+(?:[.,]\d{1,2})?)(?!\s*[.,]\d)\s*(?:reais|real|conto|contos|pila|pilas)\b|(?:\b(?:por|a|custou|custando)\s+)(\d+(?:[.,]\d{1,2})?)(?!\s*[.,]\d)\s*$)/i
+    );
 
-    if (compoundMatch && compoundMatch[1] && compoundMatch[2]) {
-      price = validateNonNegativePrice(
-        parseInt(compoundMatch[1], 10) + parseInt(compoundMatch[2], 10) / 100
-      );
+    if (compoundMatch) {
+      const reaisVal = parseInt(compoundMatch[1] || compoundMatch[3], 10);
+      const centsVal = parseInt(compoundMatch[2] || compoundMatch[4], 10);
+      if (!isNaN(reaisVal) && !isNaN(centsVal)) {
+        price = validateNonNegativePrice(reaisVal + centsVal / 100);
+        text = (
+          text.slice(0, compoundMatch.index) +
+          ' ' +
+          text.slice((compoundMatch.index || 0) + compoundMatch[0].length)
+        ).trim();
+      }
     } else if (onlyCentavosMatch && onlyCentavosMatch[1]) {
       price = validateNonNegativePrice(parseInt(onlyCentavosMatch[1], 10) / 100);
-    } else if (priceMatch && /(?:reais|real|r\$|custou|por|a\s+\d)/i.test(text)) {
-      price = validateNonNegativePrice(priceMatch[1]);
+      text = (
+        text.slice(0, onlyCentavosMatch.index) +
+        ' ' +
+        text.slice((onlyCentavosMatch.index || 0) + onlyCentavosMatch[0].length)
+      ).trim();
+    } else if (explicitPriceMatch) {
+      const captured = explicitPriceMatch[1] || explicitPriceMatch[2] || explicitPriceMatch[3];
+      if (captured) {
+        price = validateNonNegativePrice(captured);
+        text = (
+          text.slice(0, explicitPriceMatch.index) +
+          ' ' +
+          text.slice((explicitPriceMatch.index || 0) + explicitPriceMatch[0].length)
+        ).trim();
+      }
     }
 
+    // 2. Quantidade / Peso (com conversão de gramas para kg)
     let quantity = 1;
-    const qtyMatch = text.match(/^(\d+(?:[.,]\d+)?)\s*(?:unidades?|itens?|quilos?|kg|pct|pacotes?|caixas?)?/i);
+    let hasExplicitQty = false;
+    const qtyMatch = text.match(
+      /^(\d+(?:[.,]\d+)?)\s*(?:(gramas?|g)\b|(?:kg|quilos?|x|unidades?|un|itens?|pct|pacotes?|caixas?)\b)?\s*(?:de\s+|da\s+|do\s+)?/i
+    );
     if (qtyMatch) {
-      quantity = validatePositiveQuantity(qtyMatch[1], 1);
-    } else if (/^(?:meio|meia)\s+(?:quilo|kg)/i.test(text)) {
+      const rawNum = parseFloat(qtyMatch[1].replace(',', '.'));
+      const unitRaw = (qtyMatch[2] || '').toLowerCase();
+      if (!isNaN(rawNum) && rawNum > 0) {
+        if (unitRaw === 'g' || unitRaw === 'grama' || unitRaw === 'gramas') {
+          quantity = validatePositiveQuantity(rawNum / 1000, 0.1);
+          isWeighted = true;
+        } else {
+          quantity = validatePositiveQuantity(rawNum, 1);
+        }
+        hasExplicitQty = true;
+        text = text.slice(qtyMatch[0].length).trim();
+      }
+    } else if (/^(?:meio|meia)\s+(?:quilo|kg)\b/i.test(text)) {
       quantity = 0.5;
-    } else if (/^(?:dois|duas)\b/i.test(text)) {
-      quantity = 2;
-    } else if (/^tr[êe]s\b/i.test(text)) {
-      quantity = 3;
-    } else if (/^quatro\b/i.test(text)) {
-      quantity = 4;
-    } else if (/^cinco\b/i.test(text)) {
-      quantity = 5;
+      isWeighted = true;
+      hasExplicitQty = true;
+      text = text.replace(/^(?:meio|meia)\s+(?:quilo|kg)\s*(?:de\s+)?/i, '').trim();
+    } else {
+      const extMap: Record<string, number> = {
+        um: 1, uma: 1, dois: 2, duas: 2, tres: 3, três: 3, quatro: 4, cinco: 5,
+        seis: 6, sete: 7, oito: 8, nove: 9, dez: 10, duzia: 12, dúzia: 12,
+      };
+      const firstWord = text.match(/^([a-zA-ZÀ-ÿ]+)\s+(.+)$/);
+      if (firstWord && extMap[firstWord[1].toLowerCase()] !== undefined) {
+        quantity = extMap[firstWord[1].toLowerCase()];
+        hasExplicitQty = true;
+        text = firstWord[2].trim();
+      }
     }
 
-    let cleanName = safeInput
-      .replace(/^(adicionar|adicione|adiciona|coloca|coloque|comprar|comprei|botar|bota|insere|inserir)\s+/i, '')
-      .replace(/(?:\b(?:por|a|de|custou|custando)\s+)?(?:r\$\s*)?\d+\s*(?:reais|real|pila)?\s+e\s+\d{1,2}\s*(?:centavos|centavo|cts)?\b/gi, '')
-      .replace(/(?:\b(?:por|a|de|custou|custando)\s+)?(?:r\$\s*)?\d{1,2}\s*(?:centavos|centavo|cts)\b/gi, '')
-      .replace(/(?:por|a|custou|de)?\s*\d+(?:[.,]\d{1,2})?\s*(?:reais|real|r\$)/gi, '')
-      .replace(/^\d+(?:[.,]\d+)?\s*/i, '')
+    if (!hasExplicitQty) {
+      const inlineWeight = text.match(/\b(\d+(?:[.,]\d+)?)\s*(gramas?|g|quilos?|kg)\b/i);
+      if (inlineWeight) {
+        const parsedW = parseFloat(inlineWeight[1].replace(',', '.'));
+        const wUnit = inlineWeight[2].toLowerCase();
+        if (!isNaN(parsedW) && parsedW > 0) {
+          quantity = validatePositiveQuantity(
+            wUnit === 'g' || wUnit === 'grama' || wUnit === 'gramas' ? parsedW / 1000 : parsedW,
+            1
+          );
+          isWeighted = true;
+          text = (
+            text.slice(0, inlineWeight.index) +
+            ' ' +
+            text.slice((inlineWeight.index || 0) + inlineWeight[0].length)
+          ).trim();
+        }
+      }
+    }
+
+    let cleanName = text
+      .replace(/^(?:quilos?|kg|gramas?|\bg\b|unidades?|un)\s+(?:de\s+|da\s+|do\s+)?/i, '')
+      .replace(/^(?:de|da|do|dos|das)\s+/i, '')
       .replace(/\b(em|no|na)\s+promoção\b/gi, '')
       .replace(/\s+(?:por|a|de)$/i, '')
+      .replace(/\s+/g, ' ')
       .trim();
 
     if (!cleanName) cleanName = safeInput;
@@ -334,12 +441,12 @@ async function startServer() {
     let category = 'Geral';
     if (/(?:pão|pães|bolo|torta|biscoito|croissant|padaria)/i.test(cleanName)) category = 'Padaria';
     else if (/(?:carne|frango|peixe|alcatra|contrafilé|bife|costela|moída|linguiça|salsicha|açougue)/i.test(cleanName)) category = 'Açougue';
-    else if (/(?:leite|queijo|iogurte|manteiga|requeijão|nata)/i.test(cleanName)) category = 'Laticínios';
-    else if (/(?:maçã|banana|tomate|alface|cebola|alho|laranja|limão|batata|cenoura|fruta|legume|verdura)/i.test(cleanName)) category = 'Hortifrúti';
+    else if (/(?:leite|queijo|iogurte|manteiga|requeijão|nata)/i.test(cleanName)) category = 'Frios';
+    else if (/(?:maçã|banana|tomate|alface|cebola|alho|laranja|limão|batata|cenoura|fruta|legume|verdura)/i.test(cleanName)) category = 'Frutas/Legumes';
     else if (/(?:detergente|sabão|amaciante|desinfetante|esponja|água sanitária|limpeza)/i.test(cleanName)) category = 'Limpeza';
     else if (/(?:cerveja|refrigerante|suco|água|vinho|energético|vodka)/i.test(cleanName)) category = 'Bebidas';
     else if (/(?:shampoo|sabonete|pasta de dente|escova|desodorante|papel higiênico)/i.test(cleanName)) category = 'Higiene';
-    else if (/(?:arroz|feijão|óleo|açúcar|sal|café|macarrão|farinha)/i.test(cleanName)) category = 'Mercearia';
+    else if (/(?:arroz|feijão|óleo|açúcar|sal|café|macarrão|farinha)/i.test(cleanName)) category = 'Alimentos';
 
     return validateAndSanitizeVoiceItem(
       {
@@ -365,25 +472,8 @@ async function startServer() {
     }
 
     // 2. Rate Limiter em memória por IP (máximo de 20 requisições por minuto por IP)
-    const clientIp = getClientIp(req);
-    const now = Date.now();
-    const rateEntry = voiceRateLimitStore.get(clientIp);
-
-    if (!rateEntry || now >= rateEntry.resetAt) {
-      voiceRateLimitStore.set(clientIp, {
-        count: 1,
-        resetAt: now + VOICE_RATE_LIMIT_WINDOW_MS,
-      });
-    } else {
-      if (rateEntry.count >= VOICE_RATE_LIMIT_MAX_REQUESTS) {
-        const retryAfterSeconds = Math.max(1, Math.ceil((rateEntry.resetAt - now) / 1000));
-        res.setHeader('Retry-After', String(retryAfterSeconds));
-        return res.status(429).json({
-          error: `Limite de requisições excedido (máximo de ${VOICE_RATE_LIMIT_MAX_REQUESTS} por minuto). Tente novamente em ${retryAfterSeconds}s.`,
-        });
-      }
-      rateEntry.count += 1;
-      voiceRateLimitStore.set(clientIp, rateEntry);
+    if (!applyRateLimit(rateLimitStores.voice, VOICE_RATE_LIMIT_MAX_REQUESTS, req, res)) {
+      return;
     }
 
     const { transcript } = req.body || {};
@@ -438,8 +528,12 @@ async function startServer() {
 
   // Rota server-side para análise de nota fiscal
   app.post('/api/receipt-parse', async (req, res) => {
+    if (!applyRateLimit(rateLimitStores.receipt, RECEIPT_RATE_LIMIT_MAX_REQUESTS, req, res)) {
+      return;
+    }
+
     try {
-      const { base64DataUrl } = req.body;
+      const { base64DataUrl } = req.body || {};
       if (!base64DataUrl || typeof base64DataUrl !== 'string') {
         return res.status(400).json({ error: 'Imagem da nota fiscal ausente.' });
       }
@@ -450,8 +544,12 @@ async function startServer() {
       let base64Data = base64DataUrl;
       if (base64DataUrl.includes(';base64,')) {
         const parts = base64DataUrl.split(';base64,');
-        mimeType = parts[0].replace('data:', '') || 'image/jpeg';
+        mimeType = (parts[0].replace('data:', '') || 'image/jpeg').trim().toLowerCase();
         base64Data = parts[1];
+      }
+
+      if (!mimeType.startsWith('image/')) {
+        return res.status(400).json({ error: 'Formato de arquivo inválido. Envie apenas imagens.' });
       }
 
       const prompt = `Você é um leitor especialista em notas fiscais e cupons de compras no Brasil.
@@ -517,8 +615,17 @@ Regras de análise:
       if (firstBracket !== -1 && lastBracket !== -1) {
         raw = raw.substring(firstBracket, lastBracket + 1);
       }
-      const items = JSON.parse(raw);
-      res.json({ items });
+      const parsedItems = JSON.parse(raw);
+      const safeItems = Array.isArray(parsedItems)
+        ? parsedItems
+            .filter((it: any) => it && typeof it.name === 'string' && sanitizeCleanString(it.name, MAX_ITEM_NAME_LENGTH))
+            .map((it: any) => ({
+              name: sanitizeCleanString(it.name, MAX_ITEM_NAME_LENGTH),
+              quantity: validatePositiveQuantity(it.quantity, 1),
+              price: validateNonNegativePrice(it.price),
+            }))
+        : [];
+      res.json({ items: safeItems });
     } catch (err: any) {
       console.warn('Aviso na rota /api/receipt-parse:', err?.message || err);
       res.status(200).json({ items: [], warning: 'Não foi possível processar a nota fiscal no momento.' });

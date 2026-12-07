@@ -9,11 +9,15 @@ import {
 
 const LOCAL_STORAGE_KEY = 'lista_e_compra_template_lists';
 
+const getListsStorageKey = (userId?: string | null): string =>
+  userId ? `${LOCAL_STORAGE_KEY}_${userId}` : `${LOCAL_STORAGE_KEY}_guest`;
+
 const INITIAL_STARTER_LISTS: List[] = [];
 
-const loadLocalLists = (): List[] => {
+const loadLocalLists = (userId?: string | null): List[] => {
+  if (!userId) return INITIAL_STARTER_LISTS;
   try {
-    const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
+    const saved = localStorage.getItem(getListsStorageKey(userId));
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed)) {
@@ -28,9 +32,10 @@ const loadLocalLists = (): List[] => {
   return INITIAL_STARTER_LISTS;
 };
 
-const saveToLocal = (newLists: List[]) => {
+const saveToLocal = (newLists: List[], userId?: string | null) => {
+  if (!userId) return;
   try {
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(newLists));
+    localStorage.setItem(getListsStorageKey(userId), JSON.stringify(newLists));
   } catch (e) {
     console.warn('Erro ao salvar listas no localStorage:', e);
   }
@@ -42,24 +47,38 @@ const isValidUUID = (val?: string): boolean =>
   );
 
 export function useLists(userId?: string | null) {
-  const [lists, setListsState] = useState<List[]>(loadLocalLists);
+  const [lists, setListsState] = useState<List[]>(() => loadLocalLists(userId));
   const [loading, setLoading] = useState<boolean>(false);
   const listsRef = useRef<List[]>(lists);
+  const userIdRef = useRef<string | null | undefined>(userId);
   const pendingListCreationsRef = useRef<Map<string, Promise<string>>>(new Map());
+
+  userIdRef.current = userId;
 
   const setLists = useCallback((action: List[] | ((prev: List[]) => List[])) => {
     setListsState((prev) => {
       const next = typeof action === 'function' ? action(prev) : action;
       listsRef.current = next;
-      saveToLocal(next);
+      saveToLocal(next, userIdRef.current);
       return next;
     });
   }, []);
 
   useEffect(() => {
-    listsRef.current = lists;
-    saveToLocal(lists);
-  }, [lists]);
+    const scoped = loadLocalLists(userId);
+    listsRef.current = scoped;
+    setListsState(scoped);
+  }, [userId]);
+
+  const resolveListId = useCallback(async (listId: string): Promise<string> => {
+    const pendingParent = pendingListCreationsRef.current.get(listId);
+    if (!pendingParent) return listId;
+    try {
+      return await pendingParent;
+    } catch {
+      return listId;
+    }
+  }, []);
 
   /**
    * Converte db list item para ListItem
@@ -210,7 +229,7 @@ export function useLists(userId?: string | null) {
 
     setLoading(true);
     try {
-      const localListsSnapshot = loadLocalLists();
+      const localListsSnapshot = loadLocalLists(userId);
 
       const { data: listsData, error: listsError } = await supabase
         .from('lists')
@@ -228,11 +247,10 @@ export function useLists(userId?: string | null) {
       }
 
       if (!listsData || listsData.length === 0) {
-        if (localListsSnapshot.length > 0) {
-          setLists(localListsSnapshot);
-        } else {
-          setLists([]);
-        }
+        const pendingOwned = localListsSnapshot.filter((l) =>
+          pendingListCreationsRef.current.has(l.id)
+        );
+        setLists(pendingOwned);
         setLoading(false);
         return;
       }
@@ -453,9 +471,10 @@ export function useLists(userId?: string | null) {
 
     if (isSupabaseConfigured()) {
       try {
-        const { error: itemsDelErr } = await supabase.from('list_items').delete().eq('list_id', id);
+        const resolvedId = await resolveListId(id);
+        const { error: itemsDelErr } = await supabase.from('list_items').delete().eq('list_id', resolvedId);
         if (itemsDelErr) console.error('Erro ao excluir itens da lista no Supabase:', itemsDelErr);
-        const { error: listDelErr } = await supabase.from('lists').delete().eq('id', id);
+        const { error: listDelErr } = await supabase.from('lists').delete().eq('id', resolvedId);
         if (listDelErr) console.error('Erro ao excluir lista no Supabase:', listDelErr);
       } catch (err) {
         console.error('Exceção ao deletar lista no Supabase:', err);
@@ -474,7 +493,8 @@ export function useLists(userId?: string | null) {
 
     if (isSupabaseConfigured()) {
       try {
-        const { error } = await supabase.from('lists').update({ name: trimmed }).eq('id', id);
+        const resolvedId = await resolveListId(id);
+        const { error } = await supabase.from('lists').update({ name: trimmed }).eq('id', resolvedId);
         if (error) console.error('Erro ao renomear lista no Supabase:', error);
       } catch (err) {
         console.error('Exceção ao renomear lista no Supabase:', err);
@@ -694,6 +714,7 @@ export function useLists(userId?: string | null) {
 
     if (isSupabaseConfigured()) {
       try {
+        await resolveListId(listId);
         const fullDbUpdates: Record<string, any> = {};
         if (sanitizedUpdates.name !== undefined) fullDbUpdates.name = sanitizedUpdates.name;
         if (sanitizedUpdates.category !== undefined)
@@ -756,6 +777,7 @@ export function useLists(userId?: string | null) {
 
     if (isSupabaseConfigured()) {
       try {
+        await resolveListId(listId);
         const { error } = await supabase.from('list_items').delete().eq('id', itemId);
         if (error) {
           console.error('Erro ao remover item de list_items no Supabase:', error);
@@ -771,7 +793,8 @@ export function useLists(userId?: string | null) {
   };
 
   /**
-   * Sincroniza 100% dos itens da lista na tabela 'list_items' do Supabase (ao clicar em Salvar).
+   * Sincroniza 100% dos itens da lista na tabela 'list_items' do Supabase (ao clicar em Salvar)
+   * usando upsert seguro primeiro e removendo apenas os itens excluídos.
    */
   const saveListItems = async (listId: string, itemsToSave: ListItem[]): Promise<boolean> => {
     const normalizedItems = (itemsToSave || []).map((it) => ({
@@ -787,26 +810,83 @@ export function useLists(userId?: string | null) {
     if (!isSupabaseConfigured()) return true;
 
     try {
-      const pendingParent = pendingListCreationsRef.current.get(listId);
-      const resolvedListId = pendingParent ? await pendingParent : listId;
-
-      const { error: deleteErr } = await supabase
-        .from('list_items')
-        .delete()
-        .eq('list_id', resolvedListId);
-
-      if (deleteErr) {
-        console.error('Erro ao limpar list_items anteriores antes de sincronizar:', deleteErr);
-      }
+      const resolvedListId = await resolveListId(listId);
 
       if (normalizedItems.length === 0) {
+        const { error: deleteErr } = await supabase
+          .from('list_items')
+          .delete()
+          .eq('list_id', resolvedListId);
+
+        if (deleteErr) {
+          console.error('Erro ao limpar list_items da lista vazia:', deleteErr);
+          return false;
+        }
         return true;
       }
 
-      const syncedItems = await insertListItemsWithFallback(resolvedListId, normalizedItems);
-      if (!syncedItems) {
+      const fullPayloads = normalizedItems.map((item) => ({
+        id: item.id,
+        list_id: resolvedListId,
+        name: sanitizeItemName(item.name) || 'Item',
+        category: sanitizeItemCategory(item.category, 'Geral'),
+        quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+        is_weighted: Boolean(item.isWeighted),
+        weight:
+          item.weight !== undefined && item.weight !== null && !isNaN(Number(item.weight))
+            ? Number(item.weight)
+            : Boolean(item.isWeighted)
+            ? Number(item.quantity) || 1
+            : null,
+      }));
+
+      let { data: upsertedRows, error: upsertErr } = await supabase
+        .from('list_items')
+        .upsert(fullPayloads, { onConflict: 'id' })
+        .select();
+
+      if (upsertErr) {
+        const minimalPayloads = normalizedItems.map((item) => ({
+          id: item.id,
+          list_id: resolvedListId,
+          name: sanitizeItemName(item.name) || 'Item',
+          category: sanitizeItemCategory(item.category, 'Geral'),
+          quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+        }));
+        const retryUpsert = await supabase
+          .from('list_items')
+          .upsert(minimalPayloads, { onConflict: 'id' })
+          .select();
+        upsertedRows = retryUpsert.data;
+        upsertErr = retryUpsert.error;
+      }
+
+      if (upsertErr) {
+        console.error('Erro ao sincronizar itens (upsert) em list_items:', upsertErr);
         return false;
       }
+
+      // Remove no banco apenas itens antigos que não estão mais presentes em normalizedItems
+      const keepIds = new Set(normalizedItems.map((it) => it.id));
+      const { data: existingDbRows } = await supabase
+        .from('list_items')
+        .select('id')
+        .eq('list_id', resolvedListId);
+
+      const idsToRemove = (existingDbRows || [])
+        .map((r: any) => String(r.id))
+        .filter((id) => !keepIds.has(id));
+
+      if (idsToRemove.length > 0) {
+        await supabase.from('list_items').delete().in('id', idsToRemove);
+      }
+
+      const syncedItems =
+        upsertedRows && upsertedRows.length > 0
+          ? upsertedRows.map((row: any, idx: number) =>
+              mapDbListItemToAppItem(row, normalizedItems[idx])
+            )
+          : normalizedItems;
 
       setLists((prev) =>
         prev.map((l) => (l.id === resolvedListId ? { ...l, items: syncedItems } : l))

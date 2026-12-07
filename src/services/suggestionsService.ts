@@ -440,7 +440,7 @@ export async function fetchGenericSuggestions(
       const { data, error } = await req;
 
       if (!error && data) {
-        // Mescla com a base genérica e retorna
+        // Mescla com a base genérica local sem duplicar nomes normalizados
         const dbSuggestions: ItemSuggestion[] = data.map((row: any) => ({
           id: row.id,
           name: row.name,
@@ -450,9 +450,20 @@ export async function fetchGenericSuggestions(
           defaultPricingMode: (row.default_pricing_mode as PricingModeDefault) || 'unit',
         }));
 
-        // Se query informada, filtra usando prefixo de palavras
-        return dbSuggestions
+        const seenNames = new Set(dbSuggestions.map((item) => normalizeText(item.name)));
+        const localFallbackItems: ItemSuggestion[] = inMemoryGenericSuggestions
+          .filter((item) => !seenNames.has(normalizeText(item.name)))
+          .map((item) => ({
+            name: item.name,
+            category: item.category,
+            count: item.usage_count,
+            source: 'generic' as const,
+            defaultPricingMode: item.defaultPricingMode,
+          }));
+
+        return [...dbSuggestions, ...localFallbackItems]
           .filter((item) => !cleanQuery || matchesWordPrefix(item.name, cleanQuery))
+          .sort((a, b) => (b.count || 1) - (a.count || 1))
           .slice(0, effectiveLimit);
       }
     } catch {
@@ -558,7 +569,7 @@ export async function fetchPersonalSuggestionsFromDb(
   }
 
   try {
-    // Busca os purchase_items diretamente da tabela purchase_items pelo user_id
+    // 1. Tenta buscar os purchase_items diretamente por user_id
     let query = supabase
       .from('purchase_items')
       .select('id, name, category, user_id')
@@ -568,7 +579,24 @@ export async function fetchPersonalSuggestionsFromDb(
       query = query.limit(limit * 5);
     }
 
-    const { data, error } = await query;
+    let { data, error } = await query;
+
+    // 2. Fallback caso purchase_items não possua coluna user_id ou retorne vazio: busca via join com purchases
+    if (error || !data || data.length === 0) {
+      const { data: purchasesWithItems, error: joinErr } = await supabase
+        .from('purchases')
+        .select('id, purchase_items(id, name, category)')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false })
+        .limit(limit && limit > 0 ? limit * 3 : 50);
+
+      if (!joinErr && purchasesWithItems) {
+        data = purchasesWithItems.flatMap((p: any) =>
+          Array.isArray(p.purchase_items) ? p.purchase_items : []
+        );
+        error = null;
+      }
+    }
 
     if (error || !data) {
       return [];

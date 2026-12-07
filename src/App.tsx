@@ -120,7 +120,10 @@ function MainApp() {
   };
 
   // Iniciar compra a partir de um molde de lista
-  const handleStartPurchaseFromListTemplate = (listTemplate: List) => {
+  const handleStartPurchaseFromListTemplate = (
+    listTemplate: List,
+    options?: { name?: string; budget?: number; storeName?: string }
+  ) => {
     // Garante que qualquer carrinho pendente anterior seja descartado (uma compra ativa por vez)
     purchasesHook.getPendingPurchases().forEach((p) => {
       purchasesHook.discardPurchase(p.id);
@@ -139,10 +142,12 @@ function MainApp() {
     }));
 
     const newPurchase = purchasesHook.createPurchase({
-      name: listTemplate.name || 'Nova Compra',
+      name: options?.name || listTemplate.name || 'Nova Compra',
       status: 'pending',
       origin: 'list',
       items: initialItems,
+      budget: options?.budget,
+      storeName: options?.storeName,
       fromListId: listTemplate.id,
     });
 
@@ -270,35 +275,8 @@ function MainApp() {
           setActiveListId(null);
           showToast('Molde de lista excluído.');
         }}
-        onStartPurchaseFromList={(listTemplate) => {
-          // Garante apenas uma compra ativa por vez descartando compras pendentes anteriores
-          purchasesHook.getPendingPurchases().forEach((p) => {
-            purchasesHook.discardPurchase(p.id);
-          });
-
-          const initialItems = (listTemplate.items || []).map((item) => ({
-            id: crypto.randomUUID(),
-            name: item.name,
-            category: item.category || 'Geral',
-            quantity: item.quantity || 1,
-            weight: item.weight,
-            isWeighted: item.isWeighted || false,
-            price: item.price,
-            bought: false,
-            pricingModeSource: item.pricingModeSource ?? null,
-          }));
-
-          const newPurchase = purchasesHook.createPurchase({
-            name: listTemplate.name || 'Nova Compra',
-            status: 'pending',
-            origin: 'list',
-            items: initialItems,
-            fromListId: listTemplate.id,
-          });
-
-          setActiveListId(null);
-          setActivePurchaseId(newPurchase.id);
-          showToast(`Compra iniciada com a lista "${listTemplate.name}"!`);
+        onStartPurchaseFromList={(listTemplate, options) => {
+          handleStartPurchaseFromListTemplate(listTemplate, options);
         }}
       />
     );

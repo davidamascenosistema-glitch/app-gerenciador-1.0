@@ -12,7 +12,7 @@ const ToastContext = createContext<ToastContextType | undefined>(undefined);
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const motionConfig = useMotionConfig();
   const [toast, setToast] = useState<{ id: number; message: string } | null>(null);
-  const timeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const counterRef = useRef(0);
 
   const showToast = useCallback((message: string, duration = 3000) => {

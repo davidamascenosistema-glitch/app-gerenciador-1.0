@@ -11,14 +11,18 @@ import {
 
 const STORAGE_KEY_PURCHASES = 'lista_e_compra_purchases_cache';
 
+const getPurchasesStorageKey = (userId?: string | null): string =>
+  userId ? `${STORAGE_KEY_PURCHASES}_${userId}` : `${STORAGE_KEY_PURCHASES}_guest`;
+
 const isUUID = (str?: string): boolean =>
   Boolean(
     str && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(str))
   );
 
-const loadLocalPurchases = (): Purchase[] => {
+const loadLocalPurchases = (userId?: string | null): Purchase[] => {
+  if (!userId) return [];
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PURCHASES);
+    const raw = localStorage.getItem(getPurchasesStorageKey(userId));
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) return parsed;
@@ -29,34 +33,49 @@ const loadLocalPurchases = (): Purchase[] => {
   return [];
 };
 
-const saveLocalPurchases = (items: Purchase[]) => {
+const saveLocalPurchases = (items: Purchase[], userId?: string | null) => {
+  if (!userId) return;
   try {
-    localStorage.setItem(STORAGE_KEY_PURCHASES, JSON.stringify(items));
+    localStorage.setItem(getPurchasesStorageKey(userId), JSON.stringify(items));
   } catch (e) {
     console.warn('Aviso ao salvar compras no cache local:', e);
   }
 };
 
 export function usePurchases(userId?: string | null) {
-  const [purchases, setPurchasesState] = useState<Purchase[]>(loadLocalPurchases);
+  const [purchases, setPurchasesState] = useState<Purchase[]>(() => loadLocalPurchases(userId));
   const [loading, setLoading] = useState<boolean>(false);
   const purchasesRef = useRef<Purchase[]>(purchases);
+  const userIdRef = useRef<string | null | undefined>(userId);
   const pendingPurchaseCreationsRef = useRef<Map<string, Promise<string>>>(new Map());
+
+  userIdRef.current = userId;
 
   const setPurchases = useCallback((action: Purchase[] | ((prev: Purchase[]) => Purchase[])) => {
     setPurchasesState((prev) => {
       const next = typeof action === 'function' ? action(prev) : action;
       purchasesRef.current = next;
-      saveLocalPurchases(next);
+      saveLocalPurchases(next, userIdRef.current);
       return next;
     });
   }, []);
 
-  // Garante persistência imediata no localStorage sempre que o estado purchases mudar
+  // Recarrega o cache isolado por usuário quando userId muda (ex: logout ou troca de conta)
   useEffect(() => {
-    purchasesRef.current = purchases;
-    saveLocalPurchases(purchases);
-  }, [purchases]);
+    const scoped = loadLocalPurchases(userId);
+    purchasesRef.current = scoped;
+    setPurchasesState(scoped);
+  }, [userId]);
+
+  const resolvePurchaseId = useCallback(async (purchaseId: string): Promise<string> => {
+    const pendingParent = pendingPurchaseCreationsRef.current.get(purchaseId);
+    if (!pendingParent) return purchaseId;
+    try {
+      return await pendingParent;
+    } catch {
+      return purchaseId;
+    }
+  }, []);
 
   /**
    * Converte o item da tabela purchase_items do Supabase para a interface TypeScript Item
@@ -231,7 +250,7 @@ export function usePurchases(userId?: string | null) {
 
     setLoading(true);
     try {
-      const localPurchasesSnapshot = loadLocalPurchases();
+      const localPurchasesSnapshot = loadLocalPurchases(userId);
 
       // 1. Busca as compras do usuário
       const { data: purchasesData, error: purchasesError } = await supabase
@@ -250,9 +269,10 @@ export function usePurchases(userId?: string | null) {
       }
 
       if (!purchasesData || purchasesData.length === 0) {
-        if (localPurchasesSnapshot.length > 0) {
-          setPurchases(localPurchasesSnapshot);
-        }
+        const pendingOwned = localPurchasesSnapshot.filter((p) =>
+          pendingPurchaseCreationsRef.current.has(p.id)
+        );
+        setPurchases(pendingOwned);
         setLoading(false);
         return;
       }
@@ -407,33 +427,26 @@ export function usePurchases(userId?: string | null) {
     });
 
     if (isSupabaseConfigured()) {
-      if (purchaseId) {
-        supabase
-          .from('purchase_items')
-          .delete()
-          .eq('purchase_id', purchaseId)
-          .then(() => {
-            supabase.from('purchases').delete().eq('id', purchaseId).then();
-          });
-      } else if (userId) {
-        supabase
-          .from('purchases')
-          .select('id')
-          .eq('user_id', userId)
-          .eq('status', 'pending')
-          .then(({ data }) => {
-            if (data && data.length > 0) {
-              const ids = data.map((p) => p.id);
-              supabase
-                .from('purchase_items')
-                .delete()
-                .in('purchase_id', ids)
-                .then(() => {
-                  supabase.from('purchases').delete().in('id', ids).then();
-                });
-            }
-          });
-      }
+      (async () => {
+        if (purchaseId) {
+          const resolvedId = await resolvePurchaseId(purchaseId);
+          await supabase.from('purchase_items').delete().eq('purchase_id', resolvedId);
+          await supabase.from('purchases').delete().eq('id', resolvedId);
+        } else if (userId) {
+          const { data } = await supabase
+            .from('purchases')
+            .select('id')
+            .eq('user_id', userId)
+            .eq('status', 'pending');
+          if (data && data.length > 0) {
+            const ids = data.map((p) => p.id);
+            await supabase.from('purchase_items').delete().in('purchase_id', ids);
+            await supabase.from('purchases').delete().in('id', ids);
+          }
+        }
+      })().catch((err) => {
+        console.error('Erro ao descartar compras pendentes no Supabase:', err);
+      });
     }
   };
 
@@ -444,13 +457,13 @@ export function usePurchases(userId?: string | null) {
     setPurchases((prev) => prev.filter((p) => p.id !== id));
 
     if (isSupabaseConfigured()) {
-      supabase
-        .from('purchase_items')
-        .delete()
-        .eq('purchase_id', id)
-        .then(() => {
-          supabase.from('purchases').delete().eq('id', id).then();
-        });
+      (async () => {
+        const resolvedId = await resolvePurchaseId(id);
+        await supabase.from('purchase_items').delete().eq('purchase_id', resolvedId);
+        await supabase.from('purchases').delete().eq('id', resolvedId);
+      })().catch((err) => {
+        console.error('Erro ao descartar compra no Supabase:', err);
+      });
     }
   };
 
@@ -611,7 +624,6 @@ export function usePurchases(userId?: string | null) {
       (async () => {
         try {
           const actualPurchaseId = await parentCreationPromise;
-          pendingPurchaseCreationsRef.current.delete(newPurchaseId);
 
           // 2. Cópia em lote (bulk insert único) dos itens para purchase_items após confirmação do pai
           let itemsToInsert: Item[] = [...initialItems];
@@ -636,7 +648,9 @@ export function usePurchases(userId?: string | null) {
 
               setPurchases((prev) =>
                 prev.map((p) =>
-                  p.id === actualPurchaseId ? { ...p, items: itemsToInsert } : p
+                  p.id === actualPurchaseId && p.items.length === 0
+                    ? { ...p, items: itemsToInsert }
+                    : p
                 )
               );
             }
@@ -649,17 +663,28 @@ export function usePurchases(userId?: string | null) {
             );
 
             if (syncedItems && syncedItems.length > 0) {
+              const syncedById = new Map(syncedItems.map((it) => [it.id, it]));
               newPurchase.items = syncedItems;
               setPurchases((prev) =>
-                prev.map((p) =>
-                  p.id === actualPurchaseId ? { ...p, items: syncedItems } : p
-                )
+                prev.map((p) => {
+                  if (p.id !== actualPurchaseId) return p;
+                  if (p.items.length === 0) {
+                    return { ...p, items: syncedItems };
+                  }
+                  // Preserva itens já editados/adicionados durante a sincronização inicial
+                  const merged = p.items.map((existing) => {
+                    const synced = syncedById.get(existing.id);
+                    return synced ? { ...synced, ...existing } : existing;
+                  });
+                  return { ...p, items: merged };
+                })
               );
             }
           }
         } catch (childErr) {
-          pendingPurchaseCreationsRef.current.delete(newPurchaseId);
           console.error('Exceção ao sincronizar itens iniciais da compra no Supabase:', childErr);
+        } finally {
+          pendingPurchaseCreationsRef.current.delete(newPurchaseId);
         }
       })();
     }
@@ -798,13 +823,14 @@ export function usePurchases(userId?: string | null) {
     );
 
     if (isSupabaseConfigured() && userId) {
-      supabase
-        .from('purchases')
-        .update({ name: trimmed })
-        .eq('id', purchaseId)
-        .then(({ error }) => {
-          if (error) console.error('Erro ao atualizar nome da compra no Supabase:', error);
-        });
+      (async () => {
+        const resolvedId = await resolvePurchaseId(purchaseId);
+        const { error } = await supabase
+          .from('purchases')
+          .update({ name: trimmed })
+          .eq('id', resolvedId);
+        if (error) console.error('Erro ao atualizar nome da compra no Supabase:', error);
+      })();
     }
   };
 
@@ -909,7 +935,11 @@ export function usePurchases(userId?: string | null) {
       sanitizedUpdates.price = validateItemPrice(updatedData.price);
     }
 
-    let updatedItemSnapshot: Item | null = null;
+    const targetPurchase = purchasesRef.current.find((p) => p.id === purchaseId);
+    const existingItem = targetPurchase?.items.find((item) => item.id === itemId);
+    const updatedItemSnapshot: Item | null = existingItem
+      ? { ...existingItem, ...sanitizedUpdates }
+      : null;
 
     setPurchases((prev) =>
       prev.map((p) => {
@@ -918,9 +948,7 @@ export function usePurchases(userId?: string | null) {
           ...p,
           items: p.items.map((item) => {
             if (item.id !== itemId) return item;
-            const merged = { ...item, ...sanitizedUpdates };
-            updatedItemSnapshot = merged;
-            return merged;
+            return { ...item, ...sanitizedUpdates };
           }),
         };
       })
@@ -1017,22 +1045,24 @@ export function usePurchases(userId?: string | null) {
 
     if (isSupabaseConfigured()) {
       if (isUUID(itemId)) {
-        supabase
-          .from('purchase_items')
-          .delete()
-          .eq('id', itemId)
-          .then(({ error }) => {
-            if (error) console.error('Erro ao remover item de purchase_items no Supabase:', error);
-          });
+        (async () => {
+          await resolvePurchaseId(purchaseId);
+          const { error } = await supabase
+            .from('purchase_items')
+            .delete()
+            .eq('id', itemId);
+          if (error) console.error('Erro ao remover item de purchase_items no Supabase:', error);
+        })();
       } else if (itemToRemove?.name) {
-        supabase
-          .from('purchase_items')
-          .delete()
-          .eq('purchase_id', purchaseId)
-          .eq('name', itemToRemove.name)
-          .then(({ error }) => {
-            if (error) console.error('Erro ao remover item de purchase_items:', error);
-          });
+        (async () => {
+          const resolvedId = await resolvePurchaseId(purchaseId);
+          const { error } = await supabase
+            .from('purchase_items')
+            .delete()
+            .eq('purchase_id', resolvedId)
+            .eq('name', itemToRemove.name);
+          if (error) console.error('Erro ao remover item de purchase_items:', error);
+        })();
       }
     }
   };
@@ -1041,22 +1071,20 @@ export function usePurchases(userId?: string | null) {
    * Alterna o estado de 'comprado' de um item
    */
   const toggleItemBought = (purchaseId: string, itemId: string): void => {
-    let newBoughtVal = false;
-    let toggledItemSnapshot: Item | null = null;
+    const targetPurchase = purchasesRef.current.find((p) => p.id === purchaseId);
+    const existingItem = targetPurchase?.items.find((item) => item.id === itemId);
+    if (!existingItem) return;
+
+    const newBoughtVal = !Boolean(existingItem.bought);
+    const toggledItemSnapshot: Item = { ...existingItem, bought: newBoughtVal };
 
     setPurchases((prev) =>
       prev.map((p) => {
         if (p.id !== purchaseId) return p;
 
-        const updatedItems = p.items.map((item) => {
-          if (item.id === itemId) {
-            newBoughtVal = !item.bought;
-            const updated = { ...item, bought: newBoughtVal };
-            toggledItemSnapshot = updated;
-            return updated;
-          }
-          return item;
-        });
+        const updatedItems = p.items.map((item) =>
+          item.id === itemId ? { ...item, bought: newBoughtVal } : item
+        );
 
         return {
           ...p,
@@ -1066,7 +1094,7 @@ export function usePurchases(userId?: string | null) {
     );
 
     if (isSupabaseConfigured()) {
-      if (!isUUID(itemId) && toggledItemSnapshot) {
+      if (!isUUID(itemId)) {
         insertPurchaseItemsWithFallback(purchaseId, [toggledItemSnapshot]).then((inserted) => {
           if (inserted && inserted[0]?.id) {
             const official = inserted[0];
@@ -1087,14 +1115,7 @@ export function usePurchases(userId?: string | null) {
       }
 
       (async () => {
-        const pendingParent = pendingPurchaseCreationsRef.current.get(purchaseId);
-        if (pendingParent) {
-          try {
-            await pendingParent;
-          } catch {
-            // ignore
-          }
-        }
+        await resolvePurchaseId(purchaseId);
 
         const { error } = await supabase
           .from('purchase_items')
@@ -1114,22 +1135,18 @@ export function usePurchases(userId?: string | null) {
    */
   const finishPurchase = (purchaseId: string): void => {
     const finishedAt = new Date().toISOString();
-    let calculatedTotal = 0;
+    const targetPurchase = purchasesRef.current.find((p) => p.id === purchaseId);
+    const calculatedTotal = targetPurchase ? calculatePurchaseTotal(targetPurchase) : 0;
 
     setPurchases((prev) =>
       prev.map((p) => {
         if (p.id !== purchaseId) return p;
-        if (p.status === 'finished') {
-          calculatedTotal = calculatePurchaseTotal(p);
-          return p;
-        }
-        const updated = {
+        if (p.status === 'finished') return p;
+        return {
           ...p,
           status: 'finished' as const,
           finishedAt: p.finishedAt || finishedAt,
         };
-        calculatedTotal = calculatePurchaseTotal(updated);
-        return updated;
       })
     );
 
@@ -1140,43 +1157,46 @@ export function usePurchases(userId?: string | null) {
         total_amount: calculatedTotal,
       };
 
-      supabase
-        .from('purchases')
-        .update(updatePayload)
-        .eq('id', purchaseId)
-        .then(async ({ error }) => {
-          if (error) {
-            const { error: errCompletedAt } = await supabase
+      (async () => {
+        const resolvedId = await resolvePurchaseId(purchaseId);
+
+        const { error } = await supabase
+          .from('purchases')
+          .update(updatePayload)
+          .eq('id', resolvedId);
+
+        if (error) {
+          const { error: errCompletedAt } = await supabase
+            .from('purchases')
+            .update({
+              status: 'finished',
+              completed_at: finishedAt,
+              total_amount: calculatedTotal,
+            })
+            .eq('id', resolvedId);
+
+          if (errCompletedAt) {
+            const { error: errNoTotal } = await supabase
               .from('purchases')
               .update({
                 status: 'finished',
-                completed_at: finishedAt,
-                total_amount: calculatedTotal,
+                finished_at: finishedAt,
               })
-              .eq('id', purchaseId);
+              .eq('id', resolvedId);
 
-            if (errCompletedAt) {
-              const { error: errNoTotal } = await supabase
+            if (errNoTotal) {
+              const { error: errOnlyStatus } = await supabase
                 .from('purchases')
-                .update({
-                  status: 'finished',
-                  finished_at: finishedAt,
-                })
-                .eq('id', purchaseId);
+                .update({ status: 'finished' })
+                .eq('id', resolvedId);
 
-              if (errNoTotal) {
-                const { error: errOnlyStatus } = await supabase
-                  .from('purchases')
-                  .update({ status: 'finished' })
-                  .eq('id', purchaseId);
-
-                if (errOnlyStatus) {
-                  console.error('Erro ao finalizar compra no Supabase:', errOnlyStatus);
-                }
+              if (errOnlyStatus) {
+                console.error('Erro ao finalizar compra no Supabase:', errOnlyStatus);
               }
             }
           }
-        });
+        }
+      })();
     }
   };
 

@@ -223,7 +223,7 @@ export function PurchaseSetupSheet({
 
     setIsSubmitting(true);
 
-    const cleanStore = storeName.trim();
+    const cleanStore = (storeName || storeSearchQuery).trim();
     let numericBudget: number | undefined = undefined;
 
     if (budgetValue.trim()) {
@@ -481,18 +481,38 @@ export function PurchaseSetupSheet({
                         </div>
                       </div>
                     ) : (
-                      /* Estado 2 (Digitando): Opção limpa de criação de novo estabelecimento */
-                      <div className="pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => handleSelectStore(trimmedQuery)}
-                          className="w-full flex items-center space-x-2.5 px-4 py-2.5 rounded-2xl text-left bg-emerald-50/80 hover:bg-emerald-100/80 border border-emerald-200 text-emerald-800 font-bold text-sm transition-colors cursor-pointer shadow-2xs"
-                        >
-                          <Plus className="w-4 h-4 text-emerald-600 shrink-0 stroke-[2.5]" />
-                          <span className="truncate">
-                            Adicionar <strong className="text-emerald-950 font-black">&ldquo;{trimmedQuery}&rdquo;</strong>
-                          </span>
-                        </button>
+                      /* Estado 2 (Digitando): Resultados filtrados + Opção limpa de criação de novo estabelecimento */
+                      <div className="space-y-2 pt-0.5">
+                        {filteredStores.length > 0 && (
+                          <div className="rounded-2xl border border-zinc-200/80 bg-white overflow-hidden divide-y divide-zinc-100 shadow-2xs">
+                            {filteredStores.slice(0, 4).map((store) => (
+                              <button
+                                key={store}
+                                type="button"
+                                onClick={() => handleSelectStore(store)}
+                                className="w-full flex items-center space-x-3 px-4 py-2.5 text-left hover:bg-zinc-50 active:bg-zinc-100 transition-colors cursor-pointer group"
+                              >
+                                <Store className="w-4 h-4 text-zinc-400 group-hover:text-emerald-600 transition-colors shrink-0" />
+                                <span className="text-sm font-semibold text-zinc-700 group-hover:text-zinc-900 truncate">
+                                  {store}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {!exactMatchExists && (
+                          <button
+                            type="button"
+                            onClick={() => handleSelectStore(trimmedQuery)}
+                            className="w-full flex items-center space-x-2.5 px-4 py-2.5 rounded-2xl text-left bg-emerald-50/80 hover:bg-emerald-100/80 border border-emerald-200 text-emerald-800 font-bold text-sm transition-colors cursor-pointer shadow-2xs"
+                          >
+                            <Plus className="w-4 h-4 text-emerald-600 shrink-0 stroke-[2.5]" />
+                            <span className="truncate">
+                              Adicionar <strong className="text-emerald-950 font-black">&ldquo;{trimmedQuery}&rdquo;</strong>
+                            </span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

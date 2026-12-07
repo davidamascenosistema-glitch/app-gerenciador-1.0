@@ -109,6 +109,22 @@ export const validateItemPrice = (rawPrice: unknown): number | undefined => {
   return Math.round(clamped * 100) / 100;
 };
 
+const parsePositiveQuantityOrZero = (rawQuantity: unknown): number => {
+  const parsed =
+    typeof rawQuantity === 'number'
+      ? rawQuantity
+      : typeof rawQuantity === 'string'
+      ? parseFloat(rawQuantity.replace(',', '.'))
+      : NaN;
+
+  if (!Number.isFinite(parsed) || isNaN(parsed) || parsed < MIN_ITEM_QUANTITY) {
+    return 0;
+  }
+
+  const clamped = Math.min(MAX_ITEM_QUANTITY, parsed);
+  return Math.round(clamped * 1000) / 1000;
+};
+
 /**
  * Calcula o subtotal de um item individual (considerando quantidade ou peso) com proteção anti-NaN e limites seguros
  */
@@ -119,13 +135,13 @@ export const calculateItemSubtotal = (item: Item): number => {
 
   if (item.isWeighted) {
     const rawWeight = item.weight !== undefined && item.weight !== null ? item.weight : item.quantity;
-    const weight = validateItemQuantity(rawWeight, 0);
+    const weight = parsePositiveQuantityOrZero(rawWeight);
     if (weight < MIN_ITEM_QUANTITY) return 0;
     const sub = price * weight;
     return Number.isFinite(sub) && sub >= 0 ? sub : 0;
   }
 
-  const qty = validateItemQuantity(item.quantity, 0);
+  const qty = parsePositiveQuantityOrZero(item.quantity);
   if (qty < MIN_ITEM_QUANTITY) return 0;
   const sub = price * qty;
   return Number.isFinite(sub) && sub >= 0 ? sub : 0;
@@ -259,19 +275,41 @@ export const parseBatchItemsInput = (text: string): ParsedBatchItem[] => {
     const trimmed = raw.trim();
     if (!trimmed) continue;
 
-    // Regex para identificar quantidade no início ex: "2 Leite", "3 Sabão em pó"
-    const match = trimmed.match(/^(\d+(?:[.,]\d+)?)\s+(.+)$/);
+    // Regex para identificar quantidade/peso no início ex: "2 Leite", "1,5 kg carne", "500g carne"
+    const match = trimmed.match(/^(\d+(?:[.,]\d+)?)\s*(?:(kg|quilos?|gramas?|g)\s*(?:de\s+)?)?(.+)$/i);
 
-    if (match && match[2] && match[2].trim()) {
-      const qty = validateItemQuantity(match[1], 1);
-      const cleanName = sanitizeItemName(match[2]);
-      if (cleanName) {
-        results.push({
-          name: cleanName,
-          quantity: Math.max(1, Math.min(MAX_ITEM_QUANTITY, Math.round(qty))),
-          category: 'Geral',
-          isWeighted: false,
-        });
+    if (match && match[3] && match[3].trim()) {
+      const rawQty = parseFloat(match[1].replace(',', '.'));
+      const unit = (match[2] || '').toLowerCase();
+      const cleanName = sanitizeItemName(match[3].replace(/^(?:de|da|do)\s+/i, ''));
+
+      if (cleanName && Number.isFinite(rawQty) && rawQty > 0) {
+        const isGrams = unit === 'g' || unit === 'grama' || unit === 'gramas';
+        const isKg = unit === 'kg' || unit === 'quilo' || unit === 'quilos';
+        const hasDecimal = !Number.isInteger(rawQty);
+
+        if (isGrams) {
+          results.push({
+            name: cleanName,
+            quantity: validateItemQuantity(rawQty / 1000, 0.1),
+            category: 'Geral',
+            isWeighted: true,
+          });
+        } else if (isKg || hasDecimal) {
+          results.push({
+            name: cleanName,
+            quantity: validateItemQuantity(rawQty, 1),
+            category: 'Geral',
+            isWeighted: true,
+          });
+        } else {
+          results.push({
+            name: cleanName,
+            quantity: Math.max(1, Math.min(MAX_ITEM_QUANTITY, Math.round(rawQty))),
+            category: 'Geral',
+            isWeighted: false,
+          });
+        }
       }
     } else {
       const cleanName = sanitizeItemName(trimmed);
@@ -672,16 +710,24 @@ export const parseVoiceFallbackLocally = (
   }
 
   let quantity = 1;
-  const isWeighted = /\b(kg|quilo|quilos|grama|gramas|\bg\b|pesado|pesada)\b/i.test(text);
+  let isWeighted = /\b(kg|quilo|quilos|grama|gramas|\bg\b|pesado|pesada)\b/i.test(text) || /\d+(?:[.,]\d+)?\s*(?:kg|g)\b/i.test(text);
+  let hasExplicitQuantity = false;
 
-  // 1. Extração da quantidade no início (numérico ou por extenso com suporte completo a acentos [a-zA-ZÀ-ÿ]+)
+  // 1. Extração da quantidade no início (numérico com unidade opcional de gramas/kg ou por extenso)
   const numericStartMatch = text.match(
-    /^(\d+(?:[.,]\d+)?)\s*(?:x\s*|de\s+|unidades?\s+|un\s+|itens?\s+|pct\s+|pacotes?\s+)?/i
+    /^(\d+(?:[.,]\d+)?)\s*(?:(gramas?|g)\b|(?:kg|quilos?|x|unidades?|un|itens?|pct|pacotes?)\b)?\s*(?:de\s+|da\s+|do\s+)?/i
   );
   if (numericStartMatch) {
     const parsedQty = parseFloat(numericStartMatch[1].replace(',', '.'));
+    const unitRaw = (numericStartMatch[2] || '').toLowerCase();
     if (!isNaN(parsedQty) && parsedQty > 0) {
-      quantity = parsedQty;
+      if (unitRaw === 'g' || unitRaw === 'grama' || unitRaw === 'gramas') {
+        quantity = parsedQty / 1000;
+        isWeighted = true;
+      } else {
+        quantity = parsedQty;
+      }
+      hasExplicitQuantity = true;
       text = text.slice(numericStartMatch[0].length).trim();
     }
   } else {
@@ -690,7 +736,31 @@ export const parseVoiceFallbackLocally = (
       const firstWord = firstWordMatch[1].toLowerCase();
       if (numberWords[firstWord] !== undefined) {
         quantity = numberWords[firstWord];
+        hasExplicitQuantity = true;
         text = text.slice(firstWordMatch[0].length).trim();
+      }
+    }
+  }
+
+  // Caso nenhuma quantidade inicial tenha sido encontrada, verifica peso explícito no meio/fim (ex: "carne 500g", "alcatra 2kg")
+  if (!hasExplicitQuantity) {
+    const inlineWeightMatch = text.match(/\b(\d+(?:[.,]\d+)?)\s*(gramas?|g|quilos?|kg)\b/i);
+    if (inlineWeightMatch) {
+      const parsedWeight = parseFloat(inlineWeightMatch[1].replace(',', '.'));
+      const weightUnit = inlineWeightMatch[2].toLowerCase();
+      if (!isNaN(parsedWeight) && parsedWeight > 0) {
+        quantity =
+          weightUnit === 'g' || weightUnit === 'grama' || weightUnit === 'gramas'
+            ? parsedWeight / 1000
+            : parsedWeight;
+        isWeighted = true;
+        text = (
+          text.slice(0, inlineWeightMatch.index) +
+          ' ' +
+          text.slice((inlineWeightMatch.index || 0) + inlineWeightMatch[0].length)
+        )
+          .replace(/\s+/g, ' ')
+          .trim();
       }
     }
   }

@@ -128,30 +128,6 @@ export async function parseVoiceCommand(transcript: string): Promise<ParsedVoice
     return fallbackParseVoiceCommand(transcript);
   }
 
-  const prompt = `
-Você é um extrator de dados de compras. Leia a frase do usuário e retorne APENAS um objeto JSON válido.
-
-REGRAS:
-1. Limpe o nome do produto. Remova quantidades, pesos, preços e conectivos. Coloque no singular.
-2. Preço (price) é sempre um número decimal. Se disser "X reais", "por X", price = X.
-3. Se a frase contiver "kg", "quilo", "gramas" ou "g", is_weighted DEVE ser true. O valor numérico do peso vai para a chave 'weight' (ex: 2kg -> 2, 500g -> 0.5). A quantidade (quantity) nesses casos geralmente é 1.
-4. Não adicione crases, markdown, nem a palavra json no retorno.
-
-EXEMPLOS REAIS:
-Frase: "2kg de Alcatra por 20 reais"
-JSON: {"name": "Alcatra", "quantity": 1, "price": 20.00, "is_weighted": true, "weight": 2, "category": "Açougue"}
-
-Frase: "10 pães 1 real"
-JSON: {"name": "Pão Francês", "quantity": 10, "price": 1.00, "is_weighted": false, "weight": null, "category": "Padaria"}
-
-Frase: "dois leites de cinco e trinta"
-JSON: {"name": "Leite", "quantity": 2, "price": 5.30, "is_weighted": false, "weight": null, "category": "Laticínios"}
-
-AGORA É A SUA VEZ:
-Frase: "${transcript}"
-JSON:
-`;
-
   try {
     const endpoint = typeof window !== 'undefined' ? '/api/voice-parse' : 'http://localhost:3000/api/voice-parse';
     const res = await fetch(endpoint, {
@@ -161,8 +137,6 @@ JSON:
       },
       body: JSON.stringify({
         transcript: transcript.trim(),
-        prompt,
-        model: GEMINI_VOICE_MODEL,
       }),
     });
 

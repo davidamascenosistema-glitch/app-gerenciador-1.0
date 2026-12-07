@@ -117,6 +117,9 @@ export function playSuccessChime() {
       osc.start(startTime);
       osc.stop(startTime + 0.52);
     });
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 1000);
   } catch {
     // Silencioso em caso de restrição de áudio
   }
